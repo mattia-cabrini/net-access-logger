@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Mattia Cabrini
+#
+# /usr/local/etc/net-access-logger.conf -- net-access-logger configuration.
+# Sourced by /usr/local/libexec/net-access-logger (plain sh syntax).
+#
+# This file is generated from net-access-logger.conf.sample by `make
+# install`, which asks for every value and fills in the @...@ placeholders.
+# If you copy the sample by hand, replace them yourself: the collector
+# refuses to run with a broken configuration and says so in syslog.
+
+# Destination directory, decided at install time (it must exist). It is the
+# intake of whatever consumes the .noeml files -- a mail queue dispatcher,
+# for instance. The .noeml is built in a temporary path and enters this
+# directory only when complete (as <name>.noeml.part, renamed to
+# <name>.noeml after chown/chmod).
+DEPOSIT="@DEPOSIT@"
+
+# Ownership of the deposited .noeml files. The collector always runs as root
+# (pam_exec, session stack), so the chown always succeeds for valid names.
+OWNER="@OWNER@"
+GROUP="@GROUP@"
+
+# To: header of the generated message (used by the mailer downstream).
+RECIPIENT="@RECIPIENT@"
+
+# PAM services to report (space-separated), decided at install time by the
+# "Report SSH/console logins?" questions. Interactive logins only: never
+# su, never sudo.
+SERVICES="@SERVICES@"
+
+# 1 = report only remote (SSH) sessions; 0 = also report local console
+# logins. Follows the console answer given at install time.
+REMOTE_ONLY=@REMOTE_ONLY@
+
+# Host label used in subject and filenames. Empty = `hostname -s`.
+HOSTLABEL="@HOSTLABEL@"
+
+# PGP signing, decided at install time. Empty SIGN_KEY = unsigned messages.
+# The key lives in root's keyring; SIGN_PASSFILE, when set, is a readable
+# file holding its passphrase.
+SIGN_KEY="@SIGN_KEY@"
+SIGN_PASSFILE="@SIGN_PASSFILE@"
+
+# Tool paths. Empty CMC = /usr/local/bin/cmc-eml; empty GPG = probe PATH,
+# falling back to /usr/local/bin/gpg.
+CMC="@CMC@"
+GPG="@GPG@"

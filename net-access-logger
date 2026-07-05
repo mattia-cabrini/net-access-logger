@@ -1,0 +1,308 @@
+#!/bin/sh
+#
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Mattia Cabrini
+#
+# net-access-logger -- PAM session collector.
+#
+# WHAT IT DOES
+#   pam_exec(8) runs this script every time a session opens or closes.
+#   For each such event the script writes one .noeml message (an e-mail
+#   file) reporting who logged in or out, from where, and with which SSH
+#   key. The message is built in a temporary path and moved into the
+#   destination directory (DEPOSIT) only when it is complete. Every
+#   operation is logged to syslog.
+#   Nothing is sent from here: writing files IS the whole job.
+#
+# HOW IT IS CALLED
+#   Two ways:
+#     1. by PAM, with no arguments: the "fast path". It only decides
+#        whether the event is interesting, then re-runs itself detached
+#        with --worker and returns at once, so a login is never delayed;
+#     2. by itself, with --worker: the "slow path", doing the real work
+#        in the background.
+#
+# PORTABILITY
+#   The same file works on FreeBSD and on Linux. The two differences are
+#   handled explicitly:
+#     - the session phase variable: PAM_SM_FUNC (FreeBSD/OpenPAM) versus
+#       PAM_TYPE (Linux/Linux-PAM);
+#     - setsid(1) may be missing (FreeBSD base): nohup is the fallback.
+#
+# SSH KEY IDENTIFICATION
+#   With "ExposeAuthInfo yes" in sshd_config, sshd puts SSH_AUTH_INFO_0
+#   in the PAM environment, in the form:
+#       publickey <type> <base64-key>
+#   The base64 is the very text found in authorized_keys, so the key
+#   holder is simply the comment of the matching authorized_keys line.
+#
+# PERMISSIONS
+#   The script always runs as root (PAM session stack); that is what
+#   allows it to chown the deposited files to OWNER:GROUP.
+
+set -u
+
+# ---------------------------------------------------------------------------
+# Configuration. The file is plain sh, sourced as-is. Missing mandatory
+# values are reported by the worker via syslog; the fast path never makes
+# a login fail (the PAM line uses the 'optional' flag anyway).
+# ---------------------------------------------------------------------------
+CONF=${NET_ACCESS_LOGGER_CONF:-/usr/local/etc/net-access-logger.conf}
+[ -r "$CONF" ] && . "$CONF"
+
+# Defaults for the optional settings.
+: "${SERVICES:=sshd login}"     # PAM services worth reporting
+: "${REMOTE_ONLY:=0}"           # 1 = ignore local console sessions
+: "${HOSTLABEL:=$(hostname -s 2>/dev/null || hostname)}"
+: "${CMC:=/usr/local/bin/cmc-eml}"
+
+# gpg may live outside the minimal PATH that PAM gives us (on FreeBSD it
+# is in /usr/local/bin), so probe PATH first, then fall back.
+: "${GPG:=$(command -v gpg || echo /usr/local/bin/gpg)}"
+
+# ---------------------------------------------------------------------------
+# Small helpers.
+# ---------------------------------------------------------------------------
+
+# html_escape: stdin -> stdout, make arbitrary text safe inside HTML.
+html_escape() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+# log MESSAGE: every operation, good or bad, goes to syslog under one tag.
+log() { logger -t net-access-logger "$*" 2>/dev/null; }
+
+# die MESSAGE: log the error and stop this process. The exit code is 0 on
+# purpose: PAM must never see a failure because of a logging problem.
+die() { log "ERROR: $*"; exit 0; }
+
+# key_holder BASE64: print the authorized_keys comment of the key used to
+# log in, or "unknown". It scans the accessing user's authorized_keys and
+# compares field by field, so options written before the key type
+# (from="...", restrict, command="...") do not break the match.
+key_holder() {
+	home=$(getent passwd "${PAM_USER:-}" 2>/dev/null | cut -d: -f6)
+	akeys="$home/.ssh/authorized_keys"
+
+	if [ -n "$home" ] && [ -r "$akeys" ]; then
+		# Print the field FOLLOWING the base64 key: the comment.
+		name=$(awk -v key="$1" \
+			'{ for (i = 1; i <= NF; i++) if ($i == key) { print $(i + 1); exit } }' \
+			"$akeys")
+		if [ -n "$name" ]; then
+			printf '%s\n' "$name"
+			return
+		fi
+	fi
+	printf 'unknown\n'
+}
+
+# ---------------------------------------------------------------------------
+# Message construction. Both functions read the variables prepared by the
+# worker ($body, $subject, ...) and leave the finished message in $eml.
+# ---------------------------------------------------------------------------
+
+# build_clear_eml: one cmc-eml session writes the complete message.
+build_clear_eml() {
+	{
+		printf 'do=set-body mime-type="text/html" fmt=1 path="%s"\n' "$body"
+		printf 'do=add-header key=To value="%s"\n' "$RECIPIENT"
+		printf 'do=add-header key=Subject value="%s"\n' "$subject"
+		printf 'do=add-header key=Importance value="High"\n'
+		printf 'do=add-header key=X-Priority value="1"\n'
+		printf 'do=print-clear-eml path="%s"\n' "$eml"
+		printf 'do=quit\n'
+	} | "$CMC" >/dev/null 2>&1 || die "cmc-eml failed"
+}
+
+# build_signed_eml: two passes. First cmc-eml renders the clear message,
+# then gpg detach-signs it, then a second cmc-eml run assembles
+# headers + clear message + signature.
+build_signed_eml() {
+	# Pass 1: the clear message alone (no headers), into $clear.
+	{
+		printf 'do=set-body mime-type="text/html" fmt=1 path="%s"\n' "$body"
+		printf 'do=print-clear-eml path="%s"\n' "$clear"
+		printf 'do=quit\n'
+	} | "$CMC" >/dev/null 2>&1 || die "cmc-eml (pass 1) failed"
+
+	# Detached ASCII-armored signature of the clear message.
+	if [ -n "${SIGN_PASSFILE:-}" ]; then
+		"$GPG" --pinentry-mode loopback --passphrase-fd 0 \
+		       --digest-algo SHA256 --detach-sign --armor --yes \
+		       -u "$SIGN_KEY" -o "$asc" "$clear" \
+		       < "$SIGN_PASSFILE" >/dev/null 2>&1 || die "gpg sign failed"
+	else
+		"$GPG" --digest-algo SHA256 --detach-sign --armor --yes \
+		       -u "$SIGN_KEY" -o "$asc" "$clear" \
+		       >/dev/null 2>&1 || die "gpg sign failed"
+	fi
+
+	# The signature must use CRLF line endings inside the message.
+	# BSD sed wants -i '', GNU sed wants -i: try the first, then the other.
+	CR=$(printf '\r')
+	sed -i '' "s/\$/$CR/" "$asc" 2>/dev/null || sed -i "s/\$/$CR/" "$asc"
+
+	# Pass 2: assemble the signed message into $eml.
+	{
+		printf 'do=add-header key=To value="%s"\n' "$RECIPIENT"
+		printf 'do=add-header key=Subject value="%s"\n' "$subject"
+		printf 'do=add-header key=Importance value="High"\n'
+		printf 'do=add-header key=X-Priority value="1"\n'
+		printf 'do=print-signed-eml clear-message="%s" signature="%s" path="%s"\n' \
+			"$clear" "$asc" "$eml"
+		printf 'do=quit\n'
+	} | "$CMC" >/dev/null 2>&1 || die "cmc-eml (pass 2) failed"
+}
+
+# ---------------------------------------------------------------------------
+# The worker: runs detached, builds the message, deposits it.
+# ---------------------------------------------------------------------------
+worker() {
+	# -- 0. Sanity: refuse loudly (in syslog) if the config is incomplete.
+	[ -n "${DEPOSIT:-}" ]   || die "DEPOSIT not set in $CONF"
+	[ -d "$DEPOSIT" ]       || die "DEPOSIT is not a directory: $DEPOSIT"
+	[ -n "${OWNER:-}" ]     || die "OWNER not set in $CONF"
+	[ -n "${GROUP:-}" ]     || die "GROUP not set in $CONF"
+	[ -n "${RECIPIENT:-}" ] || die "RECIPIENT not set in $CONF"
+	[ -x "$CMC" ]           || die "cmc-eml not executable: $CMC"
+
+	# -- 1. Describe the event: who, from where, what happened, when.
+	user=${PAM_USER:-unknown}
+
+	if [ -n "${PAM_RHOST:-}" ]; then
+		source_desc="SSH from $PAM_RHOST"
+	else
+		source_desc="console${PAM_TTY:+ ($PAM_TTY)}"
+	fi
+
+	if [ "$REMOTE_ONLY" = 1 ] && [ -z "${PAM_RHOST:-}" ]; then
+		log "skipping local $PHASE for $user (REMOTE_ONLY=1)"
+		exit 0
+	fi
+
+	if [ "$PHASE" = open ]; then
+		headline="New access to $user@$HOSTLABEL"
+	else
+		headline="Logout of $user@$HOSTLABEL"
+	fi
+	subject="$HOSTLABEL [WARN] - $headline"
+	when=$(LC_ALL=C date -u '+%a %b %e %H:%M:%S UTC %Y')
+
+	# -- 2. Identify the SSH key, when there is one.
+	#       SSH_AUTH_INFO_0 looks like "publickey ssh-ed25519 AAAA...".
+	auth_info=${SSH_AUTH_INFO_0:-}
+	holder=""
+	case "$auth_info" in
+	publickey\ *)
+		key_b64=$(printf '%s' "$auth_info" | awk '{print $3}')
+		holder=$(key_holder "$key_b64")
+		;;
+	"")
+		# No auth info at all: normal on the console; over SSH it
+		# means ExposeAuthInfo is off.
+		[ -n "${PAM_RHOST:-}" ] && auth_info="pubkey not exposed"
+		;;
+	*)
+		# Another method (password, keyboard-interactive, ...):
+		# report just the method name.
+		auth_info=$(printf '%s' "$auth_info" | awk '{print $1}')
+		;;
+	esac
+
+	# -- 3. Temporary files. One trap cleans them all up on any exit;
+	#       files already moved away by then simply no longer exist.
+	body=$(mktemp)  || die "mktemp failed"
+	eml=$(mktemp)   || die "mktemp failed"
+	clear=$(mktemp) || die "mktemp failed"
+	asc=$(mktemp)   || die "mktemp failed"
+	trap 'rm -f "$body" "$eml" "$clear" "$asc"' EXIT
+
+	# -- 4. Write the HTML body.
+	{
+		printf '<b>Warning</b><br>\n'
+		printf '%s<br>\n' "$(printf '%s' "$headline"    | html_escape)"
+		printf '%s<br>\n' "$when"
+		printf 'Source: %s<br>\n' "$(printf '%s' "$source_desc" | html_escape)"
+		if [ -n "${PAM_RHOST:-}" ]; then
+			printf 'Remote IP: %s<br>\n' "$(printf '%s' "$PAM_RHOST" | html_escape)"
+		fi
+		printf 'Auth Info: %s<br>\n' "$(printf '%s' "$auth_info" | html_escape)"
+		if [ -n "$holder" ]; then
+			printf 'Key Holder: %s<br>\n' "$(printf '%s' "$holder" | html_escape)"
+		else
+			printf 'Key Holder: <b>unknown</b><br>\n'
+		fi
+		printf '<br>--<br>noreply\n'
+	} > "$body"
+
+	# -- 5. Build the .noeml (still in the temporary path $eml).
+	if [ -n "${SIGN_KEY:-}" ]; then
+		build_signed_eml
+	else
+		build_clear_eml
+	fi
+
+	# -- 6. Publish: enter DEPOSIT as ".part" first, hand the file over
+	#       to OWNER:GROUP, and only then rename it to ".noeml". Whoever
+	#       watches the directory never sees a partial file, nor a
+	#       root-owned one.
+	stamp=$(date +%Y%m%d%H%M%S)
+	rand=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
+	final="$DEPOSIT/$HOSTLABEL.access.$stamp.$rand.noeml"
+	part="$final.part"
+
+	mv "$eml" "$part"             || die "cannot move the message into $DEPOSIT"
+	chown "$OWNER:$GROUP" "$part" || log "WARNING: chown $OWNER:$GROUP failed on $part"
+	chmod 0640 "$part"            || log "WARNING: chmod 0640 failed on $part"
+	mv "$part" "$final"           || die "cannot rename $part to $final"
+
+	log "deposited $final ($PHASE, user=$user, source=$source_desc, owner=$OWNER:$GROUP)"
+}
+
+# ===========================================================================
+# Worker re-entry: "$0 --worker" is the detached copy doing the real work.
+# ===========================================================================
+if [ "${1:-}" = "--worker" ]; then
+	worker
+	exit 0
+fi
+
+# ===========================================================================
+# pam_exec entry (fast path): decide, spawn the worker detached, return.
+# From here to 'exit 0' nothing may block: a login is waiting on us.
+# ===========================================================================
+
+# Which phase is this? FreeBSD/OpenPAM tells us in PAM_SM_FUNC, Linux/
+# Linux-PAM in PAM_TYPE. Anything that is not a session open/close is
+# none of our business.
+PHASE=""
+case "${PAM_SM_FUNC:-}" in
+	pam_sm_open_session)  PHASE=open ;;
+	pam_sm_close_session) PHASE=close ;;
+esac
+if [ -z "$PHASE" ]; then
+	case "${PAM_TYPE:-}" in
+		open_session)  PHASE=open ;;
+		close_session) PHASE=close ;;
+	esac
+fi
+[ -n "$PHASE" ] || exit 0
+
+# Only the interactive login services listed in the config are reported.
+service=${PAM_SERVICE:-unknown}
+case " $SERVICES " in
+	*" $service "*) ;;
+	*) exit 0 ;;
+esac
+
+log "session $PHASE: service=$service user=${PAM_USER:-unknown} rhost=${PAM_RHOST:-console}"
+
+# Spawn the detached worker and return to PAM at once. PHASE travels
+# through the environment, together with the PAM_* and SSH_AUTH_INFO_0
+# variables that pam_exec already exported.
+export PHASE
+if command -v setsid >/dev/null 2>&1; then
+	setsid "$0" --worker >/dev/null 2>&1 </dev/null &
+else
+	nohup "$0" --worker >/dev/null 2>&1 </dev/null &
+fi
+exit 0
