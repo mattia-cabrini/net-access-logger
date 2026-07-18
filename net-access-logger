@@ -125,15 +125,33 @@ build_signed_eml() {
 	} | "$CMC" >/dev/null 2>&1 || die "cmc-eml (pass 1) failed"
 
 	# Detached ASCII-armored signature of the clear message.
+	#
+	# Two details matter in the PAM context. First, the worker inherits
+	# the PAM environment, where HOME usually points to the home of the
+	# user who is logging in: gpg would then look for the signing key in
+	# THAT user's keyring. The key lives in root's keyring, so HOME is
+	# pinned to root's home. Second, there is no terminal: --batch
+	# forbids any pinentry prompt, so a passphrase problem fails fast
+	# instead of hanging on a prompt nobody can answer.
+	HOME=$(getent passwd root | cut -d: -f6)
+	export HOME
+
+	# gpg's stderr is captured and logged: "gpg sign failed" alone says
+	# nothing about WHY (no secret key, bad passphrase, agent trouble...).
+	sign_ok=yes
 	if [ -n "${SIGN_PASSFILE:-}" ]; then
-		"$GPG" --pinentry-mode loopback --passphrase-fd 0 \
+		gpg_err=$("$GPG" --batch --pinentry-mode loopback --passphrase-fd 0 \
 		       --digest-algo SHA256 --detach-sign --armor --yes \
 		       -u "$SIGN_KEY" -o "$asc" "$clear" \
-		       < "$SIGN_PASSFILE" >/dev/null 2>&1 || die "gpg sign failed"
+		       < "$SIGN_PASSFILE" 2>&1 >/dev/null) || sign_ok=no
 	else
-		"$GPG" --digest-algo SHA256 --detach-sign --armor --yes \
+		gpg_err=$("$GPG" --batch --digest-algo SHA256 --detach-sign --armor --yes \
 		       -u "$SIGN_KEY" -o "$asc" "$clear" \
-		       >/dev/null 2>&1 || die "gpg sign failed"
+		       2>&1 >/dev/null) || sign_ok=no
+	fi
+	if [ "$sign_ok" = no ]; then
+		# Everything gpg said, on one syslog line.
+		die "gpg sign failed (gpg=$GPG key=$SIGN_KEY home=$HOME): $(printf '%s' "$gpg_err" | tr '\n' ';')"
 	fi
 
 	# The signature must use CRLF line endings inside the message.
