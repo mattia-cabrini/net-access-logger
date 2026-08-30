@@ -21,6 +21,10 @@
 #   - whether to report SSH logins and whether to report console logins:
 #     two distinct questions, which decide SERVICES and REMOTE_ONLY in the
 #     configuration and which PAM files get wired below;
+#   - whether the collector may query DNS to name the client: a delivered
+#     bare address (UseDNS no, the upstream default) is reported as
+#     "hostname [address]" when its reverse record passes a charset check
+#     and forward-confirms to that same address;
 #   - whether to sign the reports with GPG, and if so the key id (it must
 #     exist in root's keyring, because the collector runs gpg as root),
 #     an optional passphrase file (it must be readable), and the path of
@@ -51,8 +55,9 @@
 #     OWNER, GROUP, DEPOSIT, RECIPIENT, HOSTLABEL, CMC, GPG,
 #     SIGN_KEY, SIGN_PASSFILE   answers to the value questions
 #                               (SIGN_KEY set implies GPG_SIGN=y)
-#     REPORT_SSH, REPORT_CONSOLE, GPG_SIGN, SSHD_EXPOSE
-#                               y or n, answers to the yes/no questions
+#     REPORT_SSH, REPORT_CONSOLE, RESOLVE_RHOST, GPG_SIGN, SSHD_EXPOSE
+#                               y or n (1/0 also understood), answers to
+#                               the yes/no questions
 #     PREFIX                    defaults to /usr/local
 #     DESTDIR                   staging root for packaging; when set, the
 #                               system wiring is skipped (do it on the
@@ -73,6 +78,7 @@ SIGN_KEY=${SIGN_KEY:-}
 SIGN_PASSFILE=${SIGN_PASSFILE:-}
 REPORT_SSH=${REPORT_SSH:-}
 REPORT_CONSOLE=${REPORT_CONSOLE:-}
+RESOLVE_RHOST=${RESOLVE_RHOST:-}
 GPG_SIGN=${GPG_SIGN:-}
 SSHD_EXPOSE=${SSHD_EXPOSE:-}
 
@@ -81,21 +87,22 @@ sysconf="$DESTDIR$PREFIX/etc"
 conf="$sysconf/net-access-logger.conf"
 collector="$PREFIX/libexec/net-access-logger"    # path as seen at runtime
 
-# yes_no QUESTION PRESET DEFAULT: true for yes. The preset (y/n), when
-# given, answers without asking; an empty interactive answer (or a closed
-# stdin) picks the DEFAULT.
+# yes_no QUESTION PRESET DEFAULT: true for yes. The preset, when given,
+# answers without asking; y/n and 1/0 are both understood, so an answer
+# may also be given in the 1/0 form the generated configuration uses. An
+# empty interactive answer (or a closed stdin) picks the DEFAULT.
 yes_no() {
 	case "$2" in
-	[Yy]*) return 0 ;;
-	[Nn]*) return 1 ;;
+	[Yy1]*) return 0 ;;
+	[Nn0]*) return 1 ;;
 	esac
 	if [ "$3" = y ]; then hint='[Y/n]'; else hint='[y/N]'; fi
 	printf '%s %s ' "$1" "$hint"
 	read -r answer || answer=""
 	[ -n "$answer" ] || answer=$3
 	case "$answer" in
-	[Yy]*) return 0 ;;
-	*)     return 1 ;;
+	[Yy1]*) return 0 ;;
+	*)      return 1 ;;
 	esac
 }
 
@@ -200,6 +207,15 @@ else
 		echo "WARNING: neither SSH nor console: the collector will stay idle" >&2
 	fi
 
+	# Whether the collector may ask DNS to name the client in the
+	# Source field ("hostname [address]"); the name is used only when
+	# it passes the collector's charset and forward-confirmation checks.
+	if yes_no "Complete the Source field via DNS (hostname [address])?" "$RESOLVE_RHOST" y; then
+		RESOLVE_RHOST=1
+	else
+		RESOLVE_RHOST=0
+	fi
+
 	# GPG signing. A preset SIGN_KEY implies yes. The key must live in
 	# root's keyring, because the collector runs gpg as root.
 	if [ -n "$SIGN_KEY" ] || yes_no "Sign the reports with GPG?" "$GPG_SIGN" n; then
@@ -257,13 +273,15 @@ if [ ! -f "$conf" ]; then
 	    -e "s|@GPG@|$GPG|" \
 	    -e "s|@SERVICES@|$SERVICES|" \
 	    -e "s|@REMOTE_ONLY@|$REMOTE_ONLY|" \
+	    -e "s|@RESOLVE_RHOST@|$RESOLVE_RHOST|" \
 	    -e "s|@SIGN_KEY@|$SIGN_KEY|" \
 	    -e "s|@SIGN_PASSFILE@|$SIGN_PASSFILE|" \
 		net-access-logger.conf.sample > "$conf"
 	chmod 0644 "$conf"
 	echo "==> installed $conf"
 	echo "    (OWNER=$OWNER GROUP=$GROUP DEPOSIT=$DEPOSIT RECIPIENT=$RECIPIENT"
-	echo "     SERVICES='$SERVICES' REMOTE_ONLY=$REMOTE_ONLY SIGN_KEY=${SIGN_KEY:-none})"
+	echo "     SERVICES='$SERVICES' REMOTE_ONLY=$REMOTE_ONLY RESOLVE_RHOST=$RESOLVE_RHOST"
+	echo "     SIGN_KEY=${SIGN_KEY:-none})"
 fi
 
 # --- 3. System wiring. --------------------------------------------------------

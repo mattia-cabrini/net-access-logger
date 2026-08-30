@@ -13,6 +13,7 @@
 #                                     RECIPIENT=a@b HOSTLABEL=host \
 #                                     CMC=/path GPG=/path \
 #                                     REPORT_SSH=y REPORT_CONSOLE=n \
+#                                     RESOLVE_RHOST=y \
 #                                     GPG_SIGN=y SIGN_KEY=id SIGN_PASSFILE=/f \
 #                                     SSHD_EXPOSE=y
 #   make uninstall   remove the collector (configuration and PAM/sshd
@@ -27,6 +28,7 @@ install: check
 	@OWNER="$(OWNER)" GROUP="$(GROUP)" DEPOSIT="$(DEPOSIT)" RECIPIENT="$(RECIPIENT)" \
 	 HOSTLABEL="$(HOSTLABEL)" CMC="$(CMC)" GPG="$(GPG)" \
 	 REPORT_SSH="$(REPORT_SSH)" REPORT_CONSOLE="$(REPORT_CONSOLE)" \
+	 RESOLVE_RHOST="$(RESOLVE_RHOST)" \
 	 GPG_SIGN="$(GPG_SIGN)" SIGN_KEY="$(SIGN_KEY)" SIGN_PASSFILE="$(SIGN_PASSFILE)" \
 	 SSHD_EXPOSE="$(SSHD_EXPOSE)" \
 	 PREFIX="$(PREFIX)" DESTDIR="$(DESTDIR)" sh ./install.sh

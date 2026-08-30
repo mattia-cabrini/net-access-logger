@@ -23,11 +23,14 @@
 #        in the background.
 #
 # PORTABILITY
-#   The same file works on FreeBSD and on Linux. The two differences are
-#   handled explicitly:
+#   The same file works on FreeBSD and on Linux. The three differences
+#   are handled explicitly:
 #     - the session phase variable: PAM_SM_FUNC (FreeBSD/OpenPAM) versus
 #       PAM_TYPE (Linux/Linux-PAM);
-#     - setsid(1) may be missing (FreeBSD base): nohup is the fallback.
+#     - setsid(1) may be missing (FreeBSD base): nohup is the fallback;
+#     - sshd's UseDNS default differs (yes on FreeBSD, no upstream), so
+#       PAM_RHOST arrives as a hostname or as a bare address:
+#       resolve_remote() adds the confirmed name to a delivered address.
 #
 # SSH KEY IDENTIFICATION
 #   With "ExposeAuthInfo yes" in sshd_config, sshd puts SSH_AUTH_INFO_0
@@ -53,6 +56,7 @@ CONF=${NET_ACCESS_LOGGER_CONF:-/usr/local/etc/net-access-logger.conf}
 # Defaults for the optional settings.
 : "${SERVICES:=sshd login}"     # PAM services worth reporting
 : "${REMOTE_ONLY:=0}"           # 1 = ignore local console sessions
+: "${RESOLVE_RHOST:=0}"         # 1 = may name the client via DNS; absent = 0
 : "${HOSTLABEL:=$(hostname -s 2>/dev/null || hostname)}"
 : "${CMC:=/usr/local/bin/cmc-eml}"
 
@@ -93,6 +97,61 @@ key_holder() {
 		fi
 	fi
 	printf 'unknown\n'
+}
+
+# resolve_remote: split PAM_RHOST into remote_addr and remote_name.
+# Depending on sshd's UseDNS setting, PAM_RHOST holds either the client's
+# hostname (FreeBSD default) or its bare address (upstream default).
+# Only a delivered address is a fact about the connection, so only that
+# direction is completed: its reverse record may add the name. A
+# delivered name is never completed with an address, because any address
+# the name resolves to is merely one of its addresses, not necessarily
+# the peer's. Lookups go through getent(1), in the base system of both
+# FreeBSD and Linux and honouring /etc/hosts and nsswitch.conf. Only the
+# detached worker gets here: a slow DNS server can delay a report, never
+# a login.
+resolve_remote() {
+	remote_name=""
+	remote_addr=""
+
+	# Which form did sshd deliver? An address is anything with a colon
+	# (IPv6) or made only of digits and dots (IPv4).
+	case "$PAM_RHOST" in
+	*:*)		remote_addr=$PAM_RHOST ;;
+	*[!0-9.]*)	remote_name=$PAM_RHOST ;;
+	*)		remote_addr=$PAM_RHOST ;;
+	esac
+
+	[ "$RESOLVE_RHOST" = 1 ] || return 0
+	[ -n "$remote_addr" ]    || return 0
+
+	# The reverse record is whatever the owner of the client's network
+	# published there, hostile bytes included. The name may label a
+	# security report only after a hostname-charset check (nothing
+	# else -- in particular no terminal escapes -- may reach syslog or
+	# the message body) ...
+	name=$(getent hosts "$remote_addr" 2>/dev/null \
+		| awk 'NF >= 2 { print $2; exit }')
+	case "$name" in
+	"" | *[!A-Za-z0-9._-]*) return 0 ;;
+	esac
+
+	# ... and forward-confirmation, the same check sshd's UseDNS does:
+	# the name must count the connecting address among its own. The
+	# lookup asks explicitly for the connection's address family:
+	# "hosts" would return a single family (IPv6 as soon as an AAAA
+	# record exists), leaving the IPv4 clients of a dual-stack name
+	# unconfirmable, and "ahosts" (AI_ADDRCONFIG) would hide AAAA
+	# records on hosts without IPv6. ahostsv4/ahostsv6 repeat each
+	# address for STREAM/DGRAM/RAW; matching on $1 does not care.
+	case "$remote_addr" in
+	*:*)	family=ahostsv6 ;;
+	*)	family=ahostsv4 ;;
+	esac
+	if getent "$family" "$name" 2>/dev/null \
+		| awk -v addr="$remote_addr" '$1 == addr { ok = 1 } END { exit !ok }'; then
+		remote_name=$name
+	fi
 }
 
 # ---------------------------------------------------------------------------
@@ -187,7 +246,14 @@ worker() {
 	user=${PAM_USER:-unknown}
 
 	if [ -n "${PAM_RHOST:-}" ]; then
-		source_desc="SSH from $PAM_RHOST"
+		# "hostname [address]" when the delivered address gained a
+		# confirmed name; PAM_RHOST as delivered in every other case.
+		resolve_remote
+		if [ -n "$remote_name" ] && [ -n "$remote_addr" ]; then
+			source_desc="SSH from $remote_name [$remote_addr]"
+		else
+			source_desc="SSH from $PAM_RHOST"
+		fi
 	else
 		source_desc="console${PAM_TTY:+ ($PAM_TTY)}"
 	fi
@@ -240,8 +306,11 @@ worker() {
 		printf '%s<br>\n' "$(printf '%s' "$headline"    | html_escape)"
 		printf '%s<br>\n' "$when"
 		printf 'Source: %s<br>\n' "$(printf '%s' "$source_desc" | html_escape)"
-		if [ -n "${PAM_RHOST:-}" ]; then
-			printf 'Remote IP: %s<br>\n' "$(printf '%s' "$PAM_RHOST" | html_escape)"
+		if [ -n "${remote_addr:-}" ]; then
+			# Only a delivered address is known to be the peer's;
+			# when sshd resolved the client itself (UseDNS yes)
+			# the name is in Source and no address is claimed.
+			printf 'Remote IP: %s<br>\n' "$(printf '%s' "$remote_addr" | html_escape)"
 		fi
 		printf 'Auth Info: %s<br>\n' "$(printf '%s' "$auth_info" | html_escape)"
 		if [ -n "$holder" ]; then

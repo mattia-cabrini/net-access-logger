@@ -1,8 +1,10 @@
 # net-access-logger
 
 PAM-based access logger. On every login and logout it writes one `.noeml`
-message (an e-mail file) reporting date and time, source (console or SSH),
-user, remote IP, authentication method and — for key-based SSH logins — the
+message (an e-mail file) reporting date and time, source (console, or SSH
+shown as `hostname [address]` when the client's address has a confirmed
+reverse record), user, remote IP, authentication method and — for
+key-based SSH logins — the
 full SSH public key together with its holder, resolved from the comment of
 the matching line in the accessing user's `authorized_keys` (via the OpenSSH
 `ExposeAuthInfo` directive and the `SSH_AUTH_INFO_0` PAM variable).
@@ -23,9 +25,17 @@ Its only jobs are writing files and logging what it does:
   deposit directory does the rest.
 
 The same script runs unmodified on FreeBSD (OpenPAM, `PAM_SM_FUNC`) and on
-Linux (Linux-PAM, `PAM_TYPE`). It can never delay or block a login: the PAM
-line uses the `optional` control flag and the heavy lifting happens in a
-detached worker (`setsid`/`nohup`) while `pam_exec` returns immediately.
+Linux (Linux-PAM, `PAM_TYPE`). sshd hands PAM a hostname where its
+`UseDNS` default is `yes` (FreeBSD) and a bare address where it is `no`
+(upstream, most Linux systems). A delivered address can be enriched into
+`hostname [address]` — the reverse record is used only after a
+hostname-charset check and forward-confirmation — while a delivered
+hostname is reported as such, since none of its addresses is known to be
+the peer's; whether DNS is queried at all is decided, like everything
+else, at install time. It can never
+delay or block a login: the PAM line uses the `optional` control flag and
+the heavy lifting happens in a detached worker (`setsid`/`nohup`) while
+`pam_exec` returns immediately.
 
 ## Requirements
 
@@ -55,7 +65,11 @@ later, but never has to be. The installer asks:
 7. whether to report SSH logins and whether to report console logins:
    two distinct questions, which decide `SERVICES` and `REMOTE_ONLY` and
    which PAM files get wired;
-8. whether to sign the reports with GPG, and if so the key id (it must
+8. whether the collector may query DNS to name the client in the
+   `Source` field (`hostname [address]`): the reverse record of a
+   delivered address is used only if it passes a hostname-charset check
+   and forward-confirms to that same address;
+9. whether to sign the reports with GPG, and if so the key id (it must
    exist in root's keyring), an optional passphrase file (it must be
    readable), and the path of `gpg` itself when it cannot be found
    automatically.
@@ -80,7 +94,7 @@ Non-interactive: every answer can be given in advance:
 ```sh
 make install OWNER=user GROUP=group DEPOSIT=/dir RECIPIENT=a@b \
              HOSTLABEL=host CMC=/path/to/cmc-eml GPG=/path/to/gpg \
-             REPORT_SSH=y REPORT_CONSOLE=n \
+             REPORT_SSH=y REPORT_CONSOLE=n RESOLVE_RHOST=y \
              GPG_SIGN=y SIGN_KEY=id SIGN_PASSFILE=/file \
              SSHD_EXPOSE=y
 ```

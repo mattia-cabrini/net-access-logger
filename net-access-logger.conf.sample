@@ -33,6 +33,13 @@ SERVICES="@SERVICES@"
 # logins. Follows the console answer given at install time.
 REMOTE_ONLY=@REMOTE_ONLY@
 
+# 1 = when sshd delivers a bare address (UseDNS no, the upstream default),
+# ask DNS for its name and report "hostname [address]"; the name is used
+# only if it passes a hostname-charset check and forward-confirms to that
+# same address. 0 = no lookups, PAM_RHOST is reported as delivered. A
+# configuration without this line behaves as 0.
+RESOLVE_RHOST=@RESOLVE_RHOST@
+
 # Host label used in subject and filenames. Empty = `hostname -s`.
 HOSTLABEL="@HOSTLABEL@"
 
